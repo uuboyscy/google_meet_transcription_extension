@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Meet 逐字稿</title>
+  <style>
+    body {
+      width: 300px;
+      margin: 0;
+      padding: 16px;
+      color: #202124;
+      background: #fff;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 17px;
+      font-weight: 650;
+    }
+    p {
+      margin: 7px 0;
+      color: #5f6368;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    .status {
+      margin: 13px 0;
+      padding: 11px;
+      border: 1px solid #dadce0;
+      border-radius: 9px;
+      background: #f8f9fa;
+      color: #3c4043;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    .actions {
+      display: grid;
+      gap: 8px;
+    }
+    button {
+      width: 100%;
+      min-height: 36px;
+      border: 1px solid #dadce0;
+      border-radius: 7px;
+      background: #fff;
+      color: #1a73e8;
+      font: inherit;
+      cursor: pointer;
+    }
+    button.primary {
+      border-color: #1a73e8;
+      background: #1a73e8;
+      color: #fff;
+    }
+    button:disabled {
+      opacity: .5;
+      cursor: default;
+    }
+  </style>
+</head>
+<body>
+  <h1>Meet 逐字稿</h1>
+  <p id="pageHint">正在檢查目前分頁…</p>
+  <div class="status" id="status">讀取狀態中…</div>
+  <div class="actions">
+    <button class="primary" id="togglePanel">開啟／縮小界面</button>
+    <button id="toggleRecording">暫停擷取</button>
+    <button id="download">另存 Markdown 副本</button>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

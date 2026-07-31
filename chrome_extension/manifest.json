@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Google Meet Caption Transcriber",
+  "version": "0.2.0",
+  "description": "Shows and saves Google Meet captions without a local server.",
+  "action": {
+    "default_title": "Meet Caption Transcriber",
+    "default_popup": "popup.html"
+  },
+  "permissions": ["activeTab", "downloads", "storage"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://meet.google.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

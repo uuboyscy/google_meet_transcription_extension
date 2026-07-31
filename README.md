@@ -1,0 +1,26 @@
+# Google Meet Caption Transcriber
+
+純 JavaScript 的 Chrome 擴充套件，不需要另外啟動本機伺服器。
+
+## 安裝
+
+1. 在 Chrome 開啟 `chrome://extensions/`。
+2. 開啟右上角的「開發人員模式」。
+3. 選擇「載入未封裝項目」。
+4. 選擇此專案中的 `chrome_extension` 資料夾。
+5. 若 Google Meet 已經開啟，重新整理該分頁。
+
+## 使用
+
+1. 進入 Google Meet 並開啟 Meet 的字幕。
+2. 逐字稿會顯示在頁面右下角，可隨時縮小或展開。
+3. 點「選擇即時檔案」，選擇 Markdown 的儲存位置。之後的新字幕會持續寫入該檔案。
+4. 也可以點「另存副本」，把目前內容另存到自行選擇的位置。
+
+逐字稿同時保存在 Chrome 的本機儲存空間。重新整理 Meet 頁面後仍會保留，按「清除」才會建立新的逐字稿。
+
+## 瀏覽器限制
+
+- 即時寫入檔案需要 Chromium 的 File System Access API。
+- Chrome 不會把完整路徑提供給擴充套件，因此界面只能顯示檔名。
+- 重新整理或關閉 Meet 分頁後，需要再次選擇即時寫入的檔案；未匯出的內容仍保存在 Chrome 中。
