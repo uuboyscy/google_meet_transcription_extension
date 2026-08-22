@@ -1,8 +1,27 @@
 (() => {
   const STORAGE_KEY = "meetTranscriberSession";
+  const UI_VERSION = 2;
   const STABLE_DELAY_MS = 1200;
   const FILE_WRITE_DELAY_MS = 500;
   const MAX_VISIBLE_ENTRIES = 200;
+  const QUICK_LANGUAGES = {
+    "zh-TW": {
+      label: "繁體中文",
+      shortLabel: "繁中",
+      patterns: [
+        /^(?=[\s\S]*\bChinese\b)(?=[\s\S]*\bMandarin\b)(?=[\s\S]*\bTraditional\b)(?![\s\S]*\bCantonese\b)[\s\S]*$/i,
+        /^(?=[\s\S]*中文)(?=[\s\S]*(?:國語|普通話|華語))(?=[\s\S]*繁體)(?![\s\S]*(?:廣東話|粵語))[\s\S]*$/i,
+      ],
+    },
+    en: {
+      label: "English",
+      shortLabel: "EN",
+      patterns: [
+        /^English(?:\s+(?:English|BETA))*$/i,
+        /^(?=[\s\S]*\bEnglish\b)(?=[\s\S]*(?:United States|\bUS\b))(?![\s\S]*(?:India|Philippines|United Kingdom|\bUK\b))[\s\S]*$/i,
+      ],
+    },
+  };
 
   const rowIds = new WeakMap();
   const rowState = new WeakMap();
@@ -11,16 +30,24 @@
   let nextRowId = 1;
   let startedAt = new Date().toISOString();
   let isRecording = true;
-  let isMinimized = false;
+  let isMinimized = true;
+  let captionLanguage = null;
+  let isChangingLanguage = false;
   let fileHandle = null;
   let fileWriteTimer = null;
   let persistTimer = null;
+  let layoutTimer = null;
+  let host = null;
   let panel = null;
   let entryList = null;
+  let launcherButton = null;
+  let launcherCount = null;
   let recordButton = null;
   let minimizeButton = null;
   let fileStatus = null;
   let countLabel = null;
+  let languageStatus = null;
+  const languageButtons = new Map();
 
   function cleanText(value) {
     return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
@@ -121,9 +148,11 @@
 
   function sessionData() {
     return {
+      uiVersion: UI_VERSION,
       startedAt,
       isRecording,
       isMinimized,
+      captionLanguage,
       entries: Array.from(entries.values()),
     };
   }
@@ -144,7 +173,10 @@
 
     startedAt = stored.startedAt || startedAt;
     isRecording = stored.isRecording !== false;
-    isMinimized = Boolean(stored.isMinimized);
+    isMinimized = stored.uiVersion === UI_VERSION ? Boolean(stored.isMinimized) : true;
+    captionLanguage = Object.hasOwn(QUICK_LANGUAGES, stored.captionLanguage)
+      ? stored.captionLanguage
+      : null;
     for (const entry of stored.entries) {
       if (entry?.id && entry?.text) {
         entries.set(entry.id, entry);
@@ -153,19 +185,40 @@
   }
 
   function updateStatus() {
-    if (!panel) {
+    if (!panel || !launcherButton) {
       return;
     }
 
-    panel.classList.toggle("is-minimized", isMinimized);
+    panel.classList.toggle("is-open", !isMinimized);
+    panel.setAttribute("aria-hidden", String(isMinimized));
+    launcherButton.classList.toggle("is-active", !isMinimized);
+    launcherButton.classList.toggle("is-paused", !isRecording);
+    launcherButton.setAttribute("aria-expanded", String(!isMinimized));
+    launcherButton.setAttribute(
+      "aria-label",
+      isMinimized ? "展開 Meet 逐字稿" : "縮小 Meet 逐字稿"
+    );
+    launcherButton.title = isMinimized ? "展開 Meet 逐字稿" : "縮小 Meet 逐字稿";
     recordButton.textContent = isRecording ? "暫停" : "繼續";
     recordButton.classList.toggle("is-paused", !isRecording);
-    minimizeButton.textContent = isMinimized ? "展開" : "縮小";
-    minimizeButton.setAttribute("aria-label", isMinimized ? "展開逐字稿" : "縮小逐字稿");
+    minimizeButton.setAttribute("aria-label", "縮小逐字稿");
     countLabel.textContent = `${entries.size} 則`;
+    launcherCount.textContent = entries.size > 99 ? "99+" : String(entries.size);
+    launcherCount.hidden = entries.size === 0;
     fileStatus.textContent = fileHandle
       ? `即時寫入：${fileHandle.name}`
       : "內容已保存在此瀏覽器";
+
+    for (const [code, button] of languageButtons) {
+      const isSelected = captionLanguage === code;
+      button.classList.toggle("is-selected", isSelected);
+      button.setAttribute("aria-pressed", String(isSelected));
+      button.disabled = isChangingLanguage;
+    }
+
+    if (!isMinimized) {
+      scheduleLayout();
+    }
   }
 
   function renderEntries() {
@@ -367,6 +420,16 @@
     isMinimized = !isMinimized;
     updateStatus();
     schedulePersist();
+    if (!isMinimized) {
+      ensureMeetCaptionsEnabled().then((result) => {
+        if (result === "enabled" && !isChangingLanguage) {
+          languageStatus.textContent = "已自動開啟 Meet CC";
+        }
+      });
+      window.requestAnimationFrame(() => {
+        entryList?.lastElementChild?.scrollIntoView({ block: "end" });
+      });
+    }
   }
 
   function createButton(label, className, handler) {
@@ -378,8 +441,611 @@
     return button;
   }
 
+  function isVisibleElement(element) {
+    if (!(element instanceof Element)) {
+      return false;
+    }
+
+    const rect = element.getBoundingClientRect();
+    const style = window.getComputedStyle(element);
+    return (
+      rect.width > 0 &&
+      rect.height > 0 &&
+      style.display !== "none" &&
+      style.visibility !== "hidden"
+    );
+  }
+
+  function accessibleText(element) {
+    return cleanText(
+      [
+        element?.getAttribute?.("aria-label"),
+        element?.getAttribute?.("data-tooltip"),
+        element?.getAttribute?.("title"),
+        element?.textContent,
+      ]
+        .filter(Boolean)
+        .join(" ")
+    );
+  }
+
+  function matchesAny(value, patterns) {
+    return patterns.some((pattern) => pattern.test(value));
+  }
+
+  function visibleInteractiveElements(scope = document) {
+    return Array.from(
+      scope.querySelectorAll(
+        'button, select, [role="button"], [role="menuitem"], [role="tab"], ' +
+          '[role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], ' +
+          '[role="radio"], [role="combobox"], [aria-haspopup="listbox"], ' +
+          '[aria-checked], [data-value]'
+      )
+    ).filter(isVisibleElement);
+  }
+
+  function findInteractive(patterns, scope = document, filter = null) {
+    return (
+      visibleInteractiveElements(scope).find((element) => {
+        const description = accessibleText(element);
+        return matchesAny(description, patterns) && (!filter || filter(element));
+      }) || null
+    );
+  }
+
+  function waitForElement(find, timeoutMs = 1800) {
+    const started = Date.now();
+    return new Promise((resolve) => {
+      const check = () => {
+        const result = find();
+        if (result || Date.now() - started >= timeoutMs) {
+          resolve(result || null);
+          return;
+        }
+        window.setTimeout(check, 80);
+      };
+      check();
+    });
+  }
+
+  function languageCodeForText(value) {
+    const text = cleanText(value);
+    for (const [code, language] of Object.entries(QUICK_LANGUAGES)) {
+      if (matchesAny(text, language.patterns)) {
+        return code;
+      }
+    }
+    return null;
+  }
+
+  function findMatchingOption(options, code) {
+    const patterns = QUICK_LANGUAGES[code]?.patterns || [];
+    return (
+      options.find((option) => matchesAny(accessibleText(option), patterns)) || null
+    );
+  }
+
+  function selectNativeCaptionLanguage(code, scope = document) {
+    const selects = Array.from(scope.querySelectorAll("select")).filter(isVisibleElement);
+    for (const select of selects) {
+      const options = Array.from(select.options || []);
+      const option = findMatchingOption(options, code);
+      if (!option) {
+        continue;
+      }
+
+      const context = cleanText(select.parentElement?.parentElement?.textContent || "");
+      const hasBothQuickLanguages =
+        Boolean(findMatchingOption(options, "zh-TW")) &&
+        Boolean(findMatchingOption(options, "en"));
+      if (!hasBothQuickLanguages && !/(caption|subtitle|language|字幕|語言)/i.test(context)) {
+        continue;
+      }
+
+      const valueSetter = Object.getOwnPropertyDescriptor(
+        window.HTMLSelectElement.prototype,
+        "value"
+      )?.set;
+      if (valueSetter) {
+        valueSetter.call(select, option.value);
+      } else {
+        select.value = option.value;
+      }
+      select.dispatchEvent(new Event("input", { bubbles: true }));
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;
+    }
+    return false;
+  }
+
+  function isLanguageOptionElement(element) {
+    const role = element.getAttribute("role");
+    return (
+      ["option", "menuitem", "menuitemradio", "menuitemcheckbox", "radio"].includes(
+        role
+      ) ||
+      element.hasAttribute("aria-checked") ||
+      (element.hasAttribute("data-value") &&
+        Boolean(element.closest('[role="listbox"], [role="menu"]')))
+    );
+  }
+
+  function visibleLanguageOptions(scope = document) {
+    return visibleInteractiveElements(scope).filter(isLanguageOptionElement);
+  }
+
+  function findVisibleLanguageOption(code, scope = document) {
+    const patterns = QUICK_LANGUAGES[code]?.patterns || [];
+    const candidates = visibleLanguageOptions(scope);
+    return (
+      candidates.find((element) => matchesAny(accessibleText(element), patterns)) ||
+      null
+    );
+  }
+
+  function findLanguageOptionsScroller() {
+    const options = visibleLanguageOptions();
+    const candidates = [];
+    const seen = new Set();
+
+    for (const option of options) {
+      let current = option.parentElement;
+      for (let depth = 0; current && depth < 8; depth += 1) {
+        if (current === document.body || current === document.documentElement) {
+          break;
+        }
+        if (!seen.has(current)) {
+          seen.add(current);
+          const style = window.getComputedStyle(current);
+          const canScroll = current.scrollHeight > current.clientHeight + 8;
+          const isScrollContainer = /(auto|scroll)/i.test(style.overflowY);
+          const isPopup = ["listbox", "menu"].includes(current.getAttribute("role"));
+          if (
+            canScroll &&
+            isVisibleElement(current) &&
+            (isScrollContainer || isPopup)
+          ) {
+            candidates.push(current);
+          }
+        }
+        current = current.parentElement;
+      }
+    }
+
+    return candidates[0] || null;
+  }
+
+  async function findLanguageOptionByScrolling(code) {
+    let option = findVisibleLanguageOption(code);
+    if (option) {
+      return option;
+    }
+
+    const scroller = await waitForElement(() => findLanguageOptionsScroller(), 1000);
+    if (!scroller) {
+      return null;
+    }
+
+    scroller.scrollTop = 0;
+    scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
+    await new Promise((resolve) => window.setTimeout(resolve, 120));
+    option = findVisibleLanguageOption(code);
+    if (option) {
+      return option;
+    }
+
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      const maximum = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+      const next = Math.min(
+        maximum,
+        scroller.scrollTop + Math.max(120, Math.floor(scroller.clientHeight * 0.7))
+      );
+      if (next <= scroller.scrollTop + 1) {
+        break;
+      }
+
+      scroller.scrollTop = next;
+      scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
+      await new Promise((resolve) => window.setTimeout(resolve, 120));
+      option = findVisibleLanguageOption(code);
+      if (option) {
+        return option;
+      }
+    }
+
+    return null;
+  }
+
+  function findLanguageField(scope = document) {
+    const fieldPatterns = [
+      /language of (?:the )?(?:meeting|call)/i,
+      /meeting language/i,
+      /caption language/i,
+      /spoken language/i,
+      /language you speak/i,
+      /字幕語言/i,
+      /會議語言/i,
+      /通話語言/i,
+      /語音語言/i,
+    ];
+
+    const candidates = visibleInteractiveElements(scope).filter(
+      (element) => element.tagName !== "SELECT"
+    );
+    const directlyLabelled = candidates.find((element) =>
+      matchesAny(accessibleText(element), fieldPatterns)
+    );
+    if (directlyLabelled) {
+      return directlyLabelled;
+    }
+
+    return (
+      candidates.find((element) => {
+        const role = element.getAttribute("role");
+        const popupType = element.getAttribute("aria-haspopup");
+        const canOpenList =
+          role === "combobox" ||
+          popupType === "listbox" ||
+          popupType === "menu" ||
+          element.tagName === "BUTTON" ||
+          role === "button";
+        if (!canOpenList) {
+          return false;
+        }
+
+        const ownText = accessibleText(element);
+        const context = cleanText(element.parentElement?.textContent || "");
+        return (
+          matchesAny(context, fieldPatterns) ||
+          (/(caption|subtitle|字幕)/i.test(context) &&
+            (/(language|語言)/i.test(context) || Boolean(languageCodeForText(ownText))))
+        );
+      }) || null
+    );
+  }
+
+  async function chooseLanguageFromOpenSurface(code, scope = document) {
+    if (selectNativeCaptionLanguage(code, scope)) {
+      return "changed";
+    }
+
+    let option = findVisibleLanguageOption(code, scope);
+    if (option) {
+      option.click();
+      return "changed";
+    }
+
+    const field = findLanguageField(scope);
+    if (!field) {
+      return "no-surface";
+    }
+
+    field.click();
+    await new Promise((resolve) => window.setTimeout(resolve, 140));
+    option = await findLanguageOptionByScrolling(code);
+    if (!option) {
+      return selectNativeCaptionLanguage(code) ? "changed" : "target-not-found";
+    }
+    option.click();
+    return "changed";
+  }
+
+  function findBottomControl(patterns) {
+    const candidates = visibleInteractiveElements().filter((element) => {
+      const rect = element.getBoundingClientRect();
+      return (
+        rect.top > window.innerHeight * 0.55 &&
+        rect.width <= 180 &&
+        rect.height <= 100 &&
+        matchesAny(accessibleText(element), patterns)
+      );
+    });
+    return candidates.sort(
+      (a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().top
+    )[0] || null;
+  }
+
+  async function openMeetCaptionSettings() {
+    const moreButton = findBottomControl([
+      /^More options/i,
+      /^More controls/i,
+      /^更多選項/i,
+      /^更多控制/i,
+      /^其他選項/i,
+    ]);
+    if (!moreButton) {
+      return null;
+    }
+
+    moreButton.click();
+    const settingsButton = await waitForElement(
+      () =>
+        findInteractive([
+          /^Settings(?:\s+Settings)?$/i,
+          /^Settings 設定$/i,
+          /^設定(?:\s+設定)?$/i,
+          /^設定 Settings$/i,
+        ]),
+      1200
+    );
+
+    if (settingsButton) {
+      settingsButton.click();
+      const dialog = await waitForElement(
+        () =>
+          Array.from(document.querySelectorAll('[role="dialog"]')).find(isVisibleElement) ||
+          null,
+        1800
+      );
+      if (!dialog) {
+        return null;
+      }
+
+      const captionsTab = findInteractive(
+        [
+          /^Captions(?:\s+Captions)?$/i,
+          /^Captions 字幕$/i,
+          /^字幕(?:\s+字幕)?$/i,
+          /^字幕 Captions$/i,
+        ],
+        dialog
+      );
+      captionsTab?.click();
+      if (captionsTab) {
+        await new Promise((resolve) => window.setTimeout(resolve, 180));
+      }
+      return dialog;
+    }
+
+    const captionsMenuItem = findInteractive([
+      /^Captions(?:\s+Captions)?$/i,
+      /^Captions 字幕$/i,
+      /^字幕(?:\s+字幕)?$/i,
+      /^字幕 Captions$/i,
+    ]);
+    if (captionsMenuItem) {
+      captionsMenuItem.click();
+      await new Promise((resolve) => window.setTimeout(resolve, 180));
+      return document;
+    }
+
+    document.body.click();
+    return null;
+  }
+
+  function applyAndCloseMeetSettings(scope) {
+    const applyButton = findInteractive(
+      [
+        /^Apply(?:\s+Apply)?$/i,
+        /^Apply 套用$/i,
+        /^套用(?:\s+套用)?$/i,
+        /^套用 Apply$/i,
+      ],
+      scope
+    );
+    applyButton?.click();
+
+    if (scope instanceof Element && scope.getAttribute("role") === "dialog") {
+      window.setTimeout(() => {
+        const closeButton = findInteractive(
+          [
+            /^Close(?:\s+Close)?$/i,
+            /^Close 關閉$/i,
+            /^關閉(?:\s+關閉)?$/i,
+            /^關閉 Close$/i,
+            /^Done(?:\s+Done)?$/i,
+            /^完成(?:\s+完成)?$/i,
+          ],
+          scope
+        );
+        closeButton?.click();
+      }, applyButton ? 180 : 0);
+    }
+  }
+
+  async function setMeetCaptionLanguage(code) {
+    const openSurfaceResult = await chooseLanguageFromOpenSurface(code);
+    if (openSurfaceResult === "changed") {
+      return true;
+    }
+    if (openSurfaceResult === "target-not-found") {
+      return false;
+    }
+
+    const settingsScope = await openMeetCaptionSettings();
+    if (!settingsScope) {
+      return false;
+    }
+
+    const settingsResult = await chooseLanguageFromOpenSurface(code, settingsScope);
+    if (settingsResult === "changed") {
+      applyAndCloseMeetSettings(settingsScope);
+      return true;
+    }
+    return false;
+  }
+
+  async function chooseQuickLanguage(code) {
+    if (isChangingLanguage || !Object.hasOwn(QUICK_LANGUAGES, code)) {
+      return;
+    }
+
+    isChangingLanguage = true;
+    languageStatus.textContent = `正在同步 ${QUICK_LANGUAGES[code].label}…`;
+    updateStatus();
+    try {
+      const changed = await setMeetCaptionLanguage(code);
+      if (changed) {
+        captionLanguage = code;
+        languageStatus.textContent = `已同步 Meet CC · ${QUICK_LANGUAGES[code].label}`;
+        schedulePersist();
+      } else {
+        languageStatus.textContent = "找不到字幕語言選單，請先開啟 Meet 的 CC 設定";
+      }
+    } catch (error) {
+      console.warn("[meet-transcriber] could not change caption language", error);
+      languageStatus.textContent = "語言同步失敗，請從 Meet 的 CC 設定選擇";
+    } finally {
+      isChangingLanguage = false;
+      updateStatus();
+    }
+  }
+
+  function syncLanguageFromMeetSettings() {
+    if (isChangingLanguage) {
+      return;
+    }
+
+    const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(
+      (dialog) =>
+        isVisibleElement(dialog) && /(caption|subtitle|字幕)/i.test(textOf(dialog))
+    );
+    for (const dialog of dialogs) {
+      const selected =
+        dialog.querySelector('select option:checked') ||
+        dialog.querySelector('[role="option"][aria-selected="true"]') ||
+        dialog.querySelector('[role="radio"][aria-checked="true"]');
+      if (!selected) {
+        continue;
+      }
+
+      const detected = languageCodeForText(selected.textContent);
+      if (captionLanguage !== detected) {
+        captionLanguage = detected;
+        languageStatus.textContent = detected
+          ? `Meet CC · ${QUICK_LANGUAGES[detected].label}`
+          : "Meet CC 使用其他語言";
+        updateStatus();
+        schedulePersist();
+      }
+      return;
+    }
+  }
+
+  function findMeetCaptionControl() {
+    return findBottomControl([
+      /^Turn (?:on|off) captions/i,
+      /^Captions/i,
+      /^Closed captions/i,
+      /^(?:開啟|關閉|顯示|隱藏)字幕/i,
+      /^字幕$/i,
+    ]);
+  }
+
+  function captionControlNeedsEnabling(control) {
+    if (!control) {
+      return false;
+    }
+
+    const description = accessibleText(control);
+    return (
+      control.getAttribute("aria-pressed") === "false" ||
+      /^(?:Turn on|Enable|Show) captions/i.test(description) ||
+      /^(?:開啟|啟用|顯示).*字幕/i.test(description)
+    );
+  }
+
+  async function ensureMeetCaptionsEnabled() {
+    const control =
+      findMeetCaptionControl() ||
+      (await waitForElement(() => findMeetCaptionControl(), 1600));
+    if (!control) {
+      return "not-found";
+    }
+    if (!captionControlNeedsEnabling(control)) {
+      return "already-enabled";
+    }
+
+    control.click();
+    return "enabled";
+  }
+
+  function findMeetControlBar(control) {
+    let current = control?.parentElement;
+    while (current && current !== document.body) {
+      const rect = current.getBoundingClientRect();
+      if (
+        rect.top > window.innerHeight - 180 &&
+        rect.height >= 44 &&
+        rect.height <= 110 &&
+        rect.width < window.innerWidth * 0.9
+      ) {
+        const visibleButtons = Array.from(
+          current.querySelectorAll('button, [role="button"]')
+        ).filter(isVisibleElement);
+        if (visibleButtons.length >= 4) {
+          return current;
+        }
+      }
+      current = current.parentElement;
+    }
+    return null;
+  }
+
+  function updateLayout() {
+    if (!host || !launcherButton) {
+      return;
+    }
+
+    const captionControl = findMeetCaptionControl();
+    const controlBar = findMeetControlBar(captionControl);
+    if (controlBar) {
+      const barRect = controlBar.getBoundingClientRect();
+      const buttonSize = 48;
+      const gap = 12;
+      const maximumPanelWidth = Math.min(420, window.innerWidth - 32);
+      const minimumPanelWidth = Math.min(320, maximumPanelWidth);
+      const rightOpeningLeft = barRect.right + gap;
+      const hasRightOpeningSpace =
+        window.innerWidth - rightOpeningLeft - 16 >= minimumPanelWidth;
+      const left = hasRightOpeningSpace
+        ? rightOpeningLeft
+        : Math.max(
+            12,
+            Math.min(
+              barRect.left - buttonSize - gap,
+              window.innerWidth - minimumPanelWidth - 16
+            )
+          );
+      const top = Math.min(
+        window.innerHeight - buttonSize - 8,
+        Math.max(8, barRect.top + (barRect.height - buttonSize) / 2)
+      );
+      host.style.left = `${Math.round(left)}px`;
+      host.style.top = `${Math.round(top)}px`;
+      host.dataset.aligned = "true";
+    } else {
+      host.style.left = "";
+      host.style.top = "";
+      host.dataset.aligned = "false";
+    }
+
+    if (!isMinimized) {
+      const launcherRect = launcherButton.getBoundingClientRect();
+      const maximumPanelWidth = Math.min(420, window.innerWidth - 32);
+      const availableRight = window.innerWidth - launcherRect.left - 16;
+      const canOpenRight = availableRight >= Math.min(320, maximumPanelWidth);
+      const panelWidth = canOpenRight
+        ? Math.min(maximumPanelWidth, availableRight)
+        : maximumPanelWidth;
+      const panelLeft = canOpenRight
+        ? Math.max(16, launcherRect.left)
+        : window.innerWidth - panelWidth - 16;
+      panel.style.width = `${Math.round(panelWidth)}px`;
+      const panelBottom = Math.max(76, window.innerHeight - launcherRect.top + 12);
+      panel.style.left = `${Math.round(panelLeft)}px`;
+      panel.style.bottom = `${Math.round(panelBottom)}px`;
+      panel.dataset.openDirection = canOpenRight ? "right" : "edge";
+    }
+  }
+
+  function scheduleLayout() {
+    window.clearTimeout(layoutTimer);
+    layoutTimer = window.setTimeout(updateLayout, 40);
+  }
+
   function createPanel() {
-    const host = document.createElement("div");
+    host = document.createElement("div");
     host.id = "meet-transcriber-root";
     const shadow = host.attachShadow({ mode: "open" });
 
@@ -388,79 +1054,228 @@
       :host {
         all: initial;
         position: fixed;
-        right: 18px;
-        bottom: 82px;
+        right: 214px;
+        bottom: 16px;
+        width: 48px;
+        height: 48px;
         z-index: 2147483647;
-        color: #202124;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        color: #f8fafd;
+        color-scheme: dark;
+        font-family: "Google Sans", Roboto, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       }
       * { box-sizing: border-box; }
+      button { font: inherit; }
+      .launcher {
+        position: relative;
+        width: 48px;
+        height: 48px;
+        display: grid;
+        place-items: center;
+        padding: 0;
+        border: 0;
+        border-radius: 50%;
+        outline: 0;
+        background: rgba(60, 64, 67, .96);
+        color: #f8fafd;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, .28);
+        cursor: pointer;
+        transition: background .16s ease, border-radius .16s ease, color .16s ease,
+          transform .16s ease;
+      }
+      .launcher:hover { background: #4a4e52; transform: translateY(-1px); }
+      .launcher:focus-visible { outline: 3px solid rgba(168, 199, 250, .72); outline-offset: 2px; }
+      .launcher.is-active {
+        border-radius: 16px;
+        background: #a8c7fa;
+        color: #062e6f;
+      }
+      .launcher.is-active:hover { background: #b7d1fb; }
+      .launcher-icon { width: 24px; height: 24px; }
+      .recording-dot {
+        position: absolute;
+        right: 7px;
+        bottom: 7px;
+        width: 7px;
+        height: 7px;
+        border: 1.5px solid #3c4043;
+        border-radius: 50%;
+        background: #f28b82;
+        box-shadow: 0 0 0 2px rgba(242, 139, 130, .15);
+        animation: recording-pulse 2s ease-out infinite;
+      }
+      .launcher.is-active .recording-dot { border-color: #a8c7fa; }
+      .launcher.is-paused .recording-dot {
+        background: #9aa0a6;
+        box-shadow: none;
+        animation: none;
+      }
+      .launcher-count {
+        position: absolute;
+        top: -5px;
+        right: -7px;
+        min-width: 20px;
+        height: 20px;
+        display: grid;
+        place-items: center;
+        padding: 0 5px;
+        border: 2px solid #202124;
+        border-radius: 10px;
+        background: #c5221f;
+        color: #fff;
+        font-size: 10px;
+        font-weight: 700;
+        line-height: 1;
+      }
+      .launcher-count[hidden] { display: none; }
       .panel {
-        width: min(380px, calc(100vw - 36px));
-        height: min(560px, calc(100vh - 120px));
-        display: flex;
+        position: fixed;
+        left: max(16px, calc(100vw - 436px));
+        bottom: 82px;
+        width: min(420px, calc(100vw - 32px));
+        height: min(620px, calc(100vh - 120px));
+        display: none;
         flex-direction: column;
         overflow: hidden;
-        border: 1px solid rgba(255, 255, 255, .16);
-        border-radius: 14px;
-        background: #fff;
-        box-shadow: 0 8px 28px rgba(0, 0, 0, .34);
+        border: 1px solid rgba(255, 255, 255, .28);
+        border-radius: 28px;
+        background:
+          radial-gradient(circle at 12% -8%, rgba(168, 199, 250, .2), transparent 42%),
+          linear-gradient(145deg, rgba(46, 49, 55, .7), rgba(20, 22, 26, .54));
+        box-shadow:
+          0 24px 64px rgba(0, 0, 0, .48),
+          inset 0 1px 0 rgba(255, 255, 255, .22),
+          inset 0 -1px 0 rgba(255, 255, 255, .06);
+        -webkit-backdrop-filter: blur(30px) saturate(180%);
+        backdrop-filter: blur(30px) saturate(180%);
+        isolation: isolate;
+        transform-origin: 24px 100%;
+        animation: glass-enter .18s cubic-bezier(.2, .8, .2, 1);
+      }
+      .panel.is-open { display: flex; }
+      .panel::before {
+        position: absolute;
+        z-index: -1;
+        inset: 0;
+        border-radius: inherit;
+        background: linear-gradient(120deg, rgba(255, 255, 255, .08), transparent 35% 72%, rgba(168, 199, 250, .06));
+        content: "";
+        pointer-events: none;
       }
       .header {
         display: flex;
         align-items: center;
-        gap: 8px;
-        min-height: 52px;
-        padding: 10px 12px;
-        background: #202124;
-        color: #fff;
+        gap: 10px;
+        min-height: 64px;
+        padding: 12px 14px 10px 18px;
+        border-bottom: 1px solid rgba(255, 255, 255, .11);
+        color: #f8fafd;
       }
       .title {
         min-width: 0;
         flex: 1;
-        font-size: 14px;
-        font-weight: 650;
+        font-size: 16px;
+        font-weight: 700;
+        letter-spacing: -.15px;
         white-space: nowrap;
       }
       .count {
-        color: #bdc1c6;
+        margin-inline-start: 5px;
+        color: rgba(232, 234, 237, .68);
         font-size: 12px;
-        font-weight: 400;
+        font-weight: 500;
       }
       button {
-        border: 1px solid #dadce0;
-        border-radius: 7px;
-        background: #fff;
-        color: #3c4043;
-        font: inherit;
+        border: 1px solid rgba(255, 255, 255, .2);
+        border-radius: 12px;
+        background: rgba(255, 255, 255, .09);
+        color: #f8fafd;
         font-size: 12px;
         cursor: pointer;
+        transition: background .14s ease, border-color .14s ease, transform .14s ease;
       }
-      button:hover { background: #f1f3f4; }
+      button:hover { background: rgba(255, 255, 255, .16); }
+      button:active { transform: scale(.97); }
+      button:focus-visible { outline: 2px solid #a8c7fa; outline-offset: 2px; }
+      button:disabled { opacity: .62; cursor: wait; }
       .header button {
-        min-height: 30px;
-        border-color: #5f6368;
-        background: transparent;
-        color: #fff;
+        min-height: 36px;
+        padding: 0 12px;
       }
-      .header button:hover { background: #3c4043; }
       .header .record {
-        border-color: #8ab4f8;
-        color: #8ab4f8;
+        border-color: rgba(168, 199, 250, .56);
+        background: rgba(168, 199, 250, .13);
+        color: #c2e7ff;
       }
       .header .record.is-paused {
-        border-color: #f28b82;
-        color: #f28b82;
+        border-color: rgba(242, 139, 130, .58);
+        background: rgba(242, 139, 130, .12);
+        color: #f2b8b5;
+      }
+      .header .minimize {
+        width: 36px;
+        padding: 0;
+        border-radius: 50%;
+      }
+      .header .minimize svg { display: block; margin: auto; }
+      .language-bar {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 11px 14px 12px 18px;
+        border-bottom: 1px solid rgba(255, 255, 255, .1);
+        background: rgba(0, 0, 0, .08);
+      }
+      .language-copy { min-width: 0; flex: 1; }
+      .language-title {
+        color: rgba(248, 250, 253, .92);
+        font-size: 12px;
+        font-weight: 650;
+      }
+      .language-status {
+        margin-top: 2px;
+        overflow: hidden;
+        color: rgba(232, 234, 237, .58);
+        font-size: 10px;
+        line-height: 1.3;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .language-options {
+        flex: none;
+        display: flex;
+        gap: 3px;
+        padding: 3px;
+        border: 1px solid rgba(255, 255, 255, .12);
+        border-radius: 13px;
+        background: rgba(7, 9, 12, .28);
+        box-shadow: inset 0 1px 2px rgba(0, 0, 0, .18);
+      }
+      .language-option {
+        min-height: 32px;
+        padding: 0 11px;
+        border: 0;
+        border-radius: 9px;
+        background: transparent;
+        color: rgba(248, 250, 253, .78);
+        font-size: 11px;
+        font-weight: 650;
+      }
+      .language-option.is-selected {
+        background: #a8c7fa;
+        color: #062e6f;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, .24), inset 0 1px 0 rgba(255, 255, 255, .4);
       }
       .entries {
         flex: 1;
         overflow-y: auto;
-        padding: 4px 14px 14px;
+        padding: 4px 16px 14px;
         overscroll-behavior: contain;
+        scrollbar-color: rgba(255, 255, 255, .25) transparent;
+        scrollbar-width: thin;
       }
       .entry {
-        padding: 11px 0;
-        border-bottom: 1px solid #eceff1;
+        padding: 13px 2px;
+        border-bottom: 1px solid rgba(255, 255, 255, .09);
       }
       .entry-meta {
         display: flex;
@@ -471,34 +1286,34 @@
       .entry-meta strong {
         min-width: 0;
         overflow: hidden;
-        color: #1a73e8;
-        font-size: 12px;
+        color: #a8c7fa;
+        font-size: 12.5px;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
       .entry-meta time {
         flex: none;
-        color: #80868b;
+        color: rgba(232, 234, 237, .5);
         font-size: 11px;
       }
       .entry-text {
-        color: #202124;
+        color: rgba(248, 250, 253, .94);
         font-size: 14px;
-        line-height: 1.45;
+        line-height: 1.5;
         overflow-wrap: anywhere;
       }
       .empty {
-        padding: 32px 16px;
-        color: #5f6368;
+        padding: 46px 24px;
+        color: rgba(232, 234, 237, .62);
         font-size: 13px;
         line-height: 1.5;
         text-align: center;
       }
       .footer {
         flex: none;
-        padding: 10px 12px;
-        border-top: 1px solid #dadce0;
-        background: #f8f9fa;
+        padding: 12px 14px 13px;
+        border-top: 1px solid rgba(255, 255, 255, .11);
+        background: rgba(0, 0, 0, .1);
       }
       .actions {
         display: grid;
@@ -507,38 +1322,64 @@
       }
       .actions button { min-height: 34px; }
       .actions .primary {
-        border-color: #1a73e8;
-        background: #1a73e8;
-        color: #fff;
+        border-color: rgba(168, 199, 250, .58);
+        background: #a8c7fa;
+        color: #062e6f;
+        font-weight: 650;
       }
-      .actions .primary:hover { background: #1765cc; }
+      .actions .primary:hover { background: #b7d1fb; }
       .file-status {
         margin-top: 7px;
         overflow: hidden;
-        color: #5f6368;
+        color: rgba(232, 234, 237, .52);
         font-size: 11px;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
-      .panel.is-minimized {
-        width: auto;
-        height: 44px;
-        border-radius: 22px;
+      @supports not ((backdrop-filter: blur(2px)) or (-webkit-backdrop-filter: blur(2px))) {
+        .panel { background: rgba(31, 33, 38, .96); }
       }
-      .panel.is-minimized .header {
-        min-height: 44px;
-        padding: 6px 8px 6px 14px;
+      @keyframes glass-enter {
+        from { opacity: 0; transform: translateY(8px) scale(.98); }
+        to { opacity: 1; transform: translateY(0) scale(1); }
       }
-      .panel.is-minimized .entries,
-      .panel.is-minimized .footer,
-      .panel.is-minimized .record {
-        display: none;
+      @keyframes recording-pulse {
+        0%, 50% { box-shadow: 0 0 0 2px rgba(242, 139, 130, .12); }
+        80%, 100% { box-shadow: 0 0 0 6px rgba(242, 139, 130, 0); }
+      }
+      @media (max-width: 560px) {
+        :host { right: 16px; }
+        .panel { height: min(560px, calc(100vh - 112px)); border-radius: 22px; }
+        .language-bar { align-items: stretch; flex-direction: column; gap: 8px; }
+        .language-options { align-self: stretch; }
+        .language-option { flex: 1; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .launcher, button { transition: none; }
+        .panel, .recording-dot { animation: none; }
       }
     `;
+
+    launcherButton = document.createElement("button");
+    launcherButton.type = "button";
+    launcherButton.className = "launcher";
+    launcherButton.innerHTML = `
+      <svg class="launcher-icon" viewBox="0 0 24 24" aria-hidden="true">
+        <path fill="currentColor" d="M5 3.75A2.75 2.75 0 0 1 7.75 1h6.84c.73 0 1.43.29 1.94.81l1.66 1.66c.52.51.81 1.21.81 1.94v12.84A2.75 2.75 0 0 1 16.25 21h-8.5A2.75 2.75 0 0 1 5 18.25V3.75Zm2.75-.75c-.41 0-.75.34-.75.75v14.5c0 .41.34.75.75.75h8.5c.41 0 .75-.34.75-.75V6h-2.25A1.75 1.75 0 0 1 13 4.25V3H7.75Zm1.5 6.25a1 1 0 0 1 1-1h3.5a1 1 0 1 1 0 2h-3.5a1 1 0 0 1-1-1Zm0 4a1 1 0 0 1 1-1h3.5a1 1 0 1 1 0 2h-3.5a1 1 0 0 1-1-1Z"/>
+      </svg>
+      <span class="recording-dot" aria-hidden="true"></span>
+    `;
+    launcherButton.addEventListener("click", togglePanel);
+
+    launcherCount = document.createElement("span");
+    launcherCount.className = "launcher-count";
+    launcherCount.hidden = true;
+    launcherButton.append(launcherCount);
 
     panel = document.createElement("section");
     panel.className = "panel";
     panel.setAttribute("aria-label", "Google Meet 逐字稿");
+    panel.setAttribute("aria-hidden", "true");
 
     const header = document.createElement("header");
     header.className = "header";
@@ -552,8 +1393,40 @@
     title.append(countLabel);
 
     recordButton = createButton("暫停", "record", toggleRecording);
-    minimizeButton = createButton("縮小", "minimize", togglePanel);
+    minimizeButton = createButton("", "minimize", togglePanel);
+    minimizeButton.innerHTML = `
+      <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+        <path fill="currentColor" d="M6.7 5.3a1 1 0 0 0-1.4 1.4l5.3 5.3-5.3 5.3a1 1 0 1 0 1.4 1.4l5.3-5.3 5.3 5.3a1 1 0 0 0 1.4-1.4L13.4 12l5.3-5.3a1 1 0 0 0-1.4-1.4L12 10.6 6.7 5.3Z"/>
+      </svg>
+    `;
     header.append(title, recordButton, minimizeButton);
+
+    const languageBar = document.createElement("div");
+    languageBar.className = "language-bar";
+    const languageCopy = document.createElement("div");
+    languageCopy.className = "language-copy";
+    const languageTitle = document.createElement("div");
+    languageTitle.className = "language-title";
+    languageTitle.textContent = "字幕語言";
+    languageStatus = document.createElement("div");
+    languageStatus.className = "language-status";
+    languageStatus.textContent = "快速同步 Meet 原生 CC";
+    languageCopy.append(languageTitle, languageStatus);
+
+    const languageOptions = document.createElement("div");
+    languageOptions.className = "language-options";
+    languageOptions.setAttribute("role", "group");
+    languageOptions.setAttribute("aria-label", "快速選擇 Meet 字幕語言");
+    for (const [code, language] of Object.entries(QUICK_LANGUAGES)) {
+      const button = createButton(language.label, "language-option", () =>
+        chooseQuickLanguage(code)
+      );
+      button.setAttribute("aria-pressed", "false");
+      button.dataset.language = code;
+      languageButtons.set(code, button);
+      languageOptions.append(button);
+    }
+    languageBar.append(languageCopy, languageOptions);
 
     entryList = document.createElement("main");
     entryList.className = "entries";
@@ -571,9 +1444,11 @@
     fileStatus = document.createElement("div");
     fileStatus.className = "file-status";
     footer.append(actions, fileStatus);
-    panel.append(header, entryList, footer);
-    shadow.append(style, panel);
+    panel.append(header, languageBar, entryList, footer);
+    shadow.append(style, launcherButton, panel);
     document.documentElement.append(host);
+    window.addEventListener("resize", scheduleLayout, { passive: true });
+    scheduleLayout();
   }
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -617,7 +1492,11 @@
     createPanel();
     renderEntries();
 
-    const observer = new MutationObserver(scanCaptions);
+    const observer = new MutationObserver(() => {
+      scanCaptions();
+      scheduleLayout();
+      syncLanguageFromMeetSettings();
+    });
     observer.observe(document.body, {
       childList: true,
       subtree: true,
@@ -625,6 +1504,7 @@
     });
 
     scanCaptions();
+    syncLanguageFromMeetSettings();
     console.info("[meet-transcriber] watching captions without a local server");
   }
 

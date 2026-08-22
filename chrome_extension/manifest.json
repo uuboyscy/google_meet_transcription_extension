@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Google Meet Caption Transcriber",
-  "version": "0.2.0",
-  "description": "Shows and saves Google Meet captions without a local server.",
+  "version": "0.3.3",
+  "description": "Shows, saves, and quickly changes the language of Google Meet captions.",
   "action": {
     "default_title": "Meet Caption Transcriber",
     "default_popup": "popup.html"
