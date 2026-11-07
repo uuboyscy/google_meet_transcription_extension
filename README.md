@@ -10,9 +10,12 @@
 4. 選擇此專案中的 `chrome_extension` 資料夾。
 5. 若 Google Meet 已經開啟，重新整理該分頁。
 
+更新程式後，請先在 `chrome://extensions/` 重新載入此擴充功能，再重新整理 Meet 分頁。
+
 ## 使用
 
 1. 進入 Google Meet；第一次展開逐字稿時，如果 CC 尚未開啟，擴充功能會自動啟用字幕。
+   新版 Meet 的「Captions and translation」會先展開上排控制，再選擇「Turn on captions」；不會啟用旁邊的「Translate speech」。
 2. Meet 底部操作列旁會出現逐字稿按鈕；按一下即可展開或縮小 liquid glass 逐字稿面板。
 3. 展開後可用「繁體中文」快速選擇 `Chinese, Mandarin (Traditional)`，或用「English」切換英文，並同步 Meet 原生 CC；其他語言仍可從 Meet 的「設定 → 字幕」選擇。
 4. 點「選擇即時檔案」，選擇 Markdown 的儲存位置。之後的新字幕會持續寫入該檔案。

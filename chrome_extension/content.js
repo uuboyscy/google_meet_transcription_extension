@@ -33,6 +33,7 @@
   let isMinimized = true;
   let captionLanguage = null;
   let isChangingLanguage = false;
+  let enableCaptionsPromise = null;
   let fileHandle = null;
   let fileWriteTimer = null;
   let persistTimer = null;
@@ -424,6 +425,8 @@
       ensureMeetCaptionsEnabled().then((result) => {
         if (result === "enabled" && !isChangingLanguage) {
           languageStatus.textContent = "已自動開啟 Meet CC";
+        } else if (result !== "already-enabled" && result !== "enabled" && !isChangingLanguage) {
+          languageStatus.textContent = "無法自動開啟 CC，請按 Meet 的字幕按鈕";
         }
       });
       window.requestAnimationFrame(() => {
@@ -478,7 +481,7 @@
       scope.querySelectorAll(
         'button, select, [role="button"], [role="menuitem"], [role="tab"], ' +
           '[role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], ' +
-          '[role="radio"], [role="combobox"], [aria-haspopup="listbox"], ' +
+          '[role="radio"], [role="switch"], [role="combobox"], [aria-haspopup="listbox"], ' +
           '[aria-checked], [data-value]'
       )
     ).filter(isVisibleElement);
@@ -923,41 +926,120 @@
   }
 
   function findMeetCaptionControl() {
+    const candidates = visibleInteractiveElements().filter((element) => {
+      const rect = element.getBoundingClientRect();
+      const label = cleanText(element.getAttribute("aria-label")) || textOf(element);
+      const isCaptionAction = /^(?:(?:turn\s+(?:on|off)|enable|disable|show|hide)\s+(?:closed\s+)?captions?\b|(?:開啟|關閉|啟用|停用|顯示|隱藏|开启|关闭|启用|显示|隐藏)\s*字幕)/i.test(label);
+      // The new expanded toolbar has wide caption actions, sometimes in a dialog.
+      if ((!isCaptionAction && (rect.top <= window.innerHeight * 0.55 || rect.width > 180 ||
+          element.closest('[role="dialog"], [role="menu"]'))) || rect.height > 100 ||
+          element.disabled || element.getAttribute("aria-disabled") === "true" ||
+          /translation|translate|翻譯|翻译/i.test(label)) {
+        return false;
+      }
+
+      // Match each label separately: icon text can be prepended to the label.
+      const labels = ["aria-label", "data-tooltip", "title"].map((name) =>
+        cleanText(element.getAttribute(name))
+      );
+      labels.push(textOf(element));
+      const isSettings = /(?:caption|subtitle|字幕).*(?:settings|options|設定|设置|選項|选项)/i;
+      const popup = element.getAttribute("aria-haspopup");
+      if (labels.some((label) => isSettings.test(label)) || (popup && popup !== "false")) {
+        return false;
+      }
+      return labels.some((label) =>
+        /\b(?:(?:turn\s+(?:on|off)|enable|disable|show|hide|toggle)\s+(?:closed\s+)?captions?|(?:closed\s+)?captions?|subtitles?|CC)\b|字幕/i.test(label)
+      ) || Array.from(element.querySelectorAll("span, i, [data-icon-name]")).some((icon) =>
+        /^(?:closed_caption|closed_caption_off|closed_caption_disabled|subtitles)$/.test(
+          icon.getAttribute("data-icon-name") || textOf(icon)
+        )
+      );
+    });
+    return candidates.sort(
+      (a, b) => b.getBoundingClientRect().top - a.getBoundingClientRect().top
+    )[0] || null;
+  }
+
+  function findMeetCaptionLauncher() {
     return findBottomControl([
-      /^Turn (?:on|off) captions/i,
-      /^Captions/i,
-      /^Closed captions/i,
-      /^(?:開啟|關閉|顯示|隱藏)字幕/i,
-      /^字幕$/i,
+      /^Captions and translation\b/i,
+      /^(?:字幕與翻譯|字幕和翻譯|字幕及翻譯|字幕和翻译)/,
+      /^translate_cc$/,
     ]);
   }
 
-  function captionControlNeedsEnabling(control) {
+  async function revealMeetCaptionControl() {
+    const launcher = findMeetCaptionLauncher();
+    if (!launcher) return null;
+
+    // Meet listens for mouseenter on the toolbar group, not just the button.
+    const group = launcher.closest('[data-content-type]') || launcher.parentElement || launcher;
+    group.dispatchEvent(new MouseEvent("mouseenter", { view: window }));
+    launcher.dispatchEvent(new MouseEvent("mouseenter", { view: window }));
+    let control = await waitForElement(findMeetCaptionControl, 500);
+    if (!control && launcher.getAttribute("aria-expanded") !== "true") {
+      launcher.click();
+      control = await waitForElement(findMeetCaptionControl, 1600);
+    }
+    return control;
+  }
+
+  function captionControlState(control) {
     if (!control) {
-      return false;
+      return "unknown";
     }
 
     const description = accessibleText(control);
-    return (
-      control.getAttribute("aria-pressed") === "false" ||
-      /^(?:Turn on|Enable|Show) captions/i.test(description) ||
-      /^(?:開啟|啟用|顯示).*字幕/i.test(description)
-    );
+    // Action labels describe what clicking will do, so "Turn off" means on.
+    if (/\b(?:turn off|disable|hide)\s+(?:closed\s+)?captions?\b|(?:關閉|关闭|停用|隱藏|隐藏)\s*字幕/i.test(description)) {
+      return "enabled";
+    }
+    if (/\b(?:turn on|enable|show)\s+(?:closed\s+)?captions?\b|(?:開啟|开启|啟用|启用|顯示|显示)\s*字幕/i.test(description)) {
+      return "disabled";
+    }
+    for (const attribute of ["aria-pressed", "aria-checked", "data-is-on"]) {
+      const value = control.getAttribute(attribute);
+      if (value === "true") return "enabled";
+      if (value === "false") return "disabled";
+    }
+    return "unknown";
   }
 
-  async function ensureMeetCaptionsEnabled() {
+  async function enableMeetCaptions() {
+    if (findMeetCaptionLauncher()?.getAttribute("aria-pressed") === "true") {
+      return "already-enabled";
+    }
     const control =
       findMeetCaptionControl() ||
+      (await revealMeetCaptionControl()) ||
       (await waitForElement(() => findMeetCaptionControl(), 1600));
     if (!control) {
       return "not-found";
     }
-    if (!captionControlNeedsEnabling(control)) {
+    if (captionControlState(control) === "enabled") {
       return "already-enabled";
     }
 
     control.click();
-    return "enabled";
+    const enabled = await waitForElement(() => {
+      const current = findMeetCaptionControl();
+      if (captionControlState(current) === "enabled") return current;
+      // Meet can collapse the expanded toolbar after clicking the action.
+      const launcher = findMeetCaptionLauncher();
+      return launcher?.getAttribute("aria-pressed") === "true" ? launcher : null;
+    }, 1800);
+    return enabled ? "enabled" : "unconfirmed";
+  }
+
+  function ensureMeetCaptionsEnabled() {
+    // A second panel click must not toggle CC off while the first is pending.
+    if (!enableCaptionsPromise) {
+      enableCaptionsPromise = enableMeetCaptions().finally(() => {
+        enableCaptionsPromise = null;
+      });
+    }
+    return enableCaptionsPromise;
   }
 
   function findMeetControlBar(control) {
@@ -987,7 +1069,7 @@
       return;
     }
 
-    const captionControl = findMeetCaptionControl();
+    const captionControl = findMeetCaptionLauncher() || findMeetCaptionControl();
     const controlBar = findMeetControlBar(captionControl);
     if (controlBar) {
       const barRect = controlBar.getBoundingClientRect();
