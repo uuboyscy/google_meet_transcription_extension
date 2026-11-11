@@ -1,5 +1,4 @@
 (() => {
-  const STORAGE_KEY = "meetTranscriberSession";
   const UI_VERSION = 2;
   const STABLE_DELAY_MS = 1200;
   const FILE_WRITE_DELAY_MS = 500;
@@ -24,7 +23,7 @@
   };
 
   const rowIds = new WeakMap();
-  const rowState = new WeakMap();
+  let rowState = new WeakMap();
   const entries = new Map();
 
   let nextRowId = 1;
@@ -36,7 +35,15 @@
   let enableCaptionsPromise = null;
   let fileHandle = null;
   let fileWriteTimer = null;
-  let persistTimer = null;
+  let pendingFileWrite = Promise.resolve();
+  let transcriptId = null;
+  let transcriptRoom = null;
+  let lastCaptionAt = 0;
+  let isLoadingTranscript = false;
+  let isArchiving = false;
+  let persistenceError = "";
+  let persistenceRequest = 0;
+  const captionsDuringArchive = new Map();
   let layoutTimer = null;
   let host = null;
   let panel = null;
@@ -113,38 +120,8 @@
     };
   }
 
-  function formatTime(value) {
-    const date = new Date(value);
-    if (Number.isNaN(date.getTime())) {
-      return value;
-    }
-    return new Intl.DateTimeFormat(undefined, {
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hour12: false,
-    }).format(date);
-  }
-
   function markdownText() {
-    const lines = [
-      "# Google Meet Transcription",
-      "",
-      `Started: \`${startedAt}\``,
-      `Updated: \`${new Date().toISOString()}\``,
-      "",
-      "## Transcript",
-      "",
-    ];
-
-    for (const entry of entries.values()) {
-      lines.push(`### [${formatTime(entry.capturedAt)}] ${entry.speaker}`);
-      lines.push("");
-      lines.push(entry.text);
-      lines.push("");
-    }
-
-    return `${lines.join("\n").trimEnd()}\n`;
+    return formatTranscriptMarkdown({ ...sessionData(), updatedAt: new Date().toISOString() });
   }
 
   function sessionData() {
@@ -158,31 +135,76 @@
     };
   }
 
-  function schedulePersist() {
-    window.clearTimeout(persistTimer);
-    persistTimer = window.setTimeout(() => {
-      chrome.storage.local.set({ [STORAGE_KEY]: sessionData() });
-    }, 250);
+  async function requestTranscript(type, data = {}) {
+    const response = await chrome.runtime.sendMessage({ type, room: transcriptRoom, ...data });
+    if (!response?.ok) throw new Error(response?.error || "無法連線到逐字稿儲存功能。");
+    return response;
+  }
+
+  async function persistTranscript() {
+    if (!transcriptId || isArchiving || isLoadingTranscript) return;
+    const request = ++persistenceRequest;
+    let errorMessage = "";
+    try {
+      await requestTranscript("SAVE_TRANSCRIPT", { id: transcriptId, record: sessionData() });
+    } catch (error) {
+      errorMessage = error.message;
+    }
+    if (request !== persistenceRequest || errorMessage === persistenceError) return;
+    persistenceError = errorMessage;
+    updateFileStatus();
+  }
+
+  function currentRoom() {
+    return location.pathname.replace(/^\/+|\/+$/g, "");
+  }
+
+  function resetTranscript() {
+    entries.clear();
+    startedAt = new Date().toISOString();
+    lastCaptionAt = 0;
+    window.clearTimeout(fileWriteTimer);
+    fileHandle = null;
   }
 
   async function restoreSession() {
-    const result = await chrome.storage.local.get(STORAGE_KEY);
-    const stored = result[STORAGE_KEY];
-    if (!stored || !Array.isArray(stored.entries)) {
-      return;
-    }
+    isLoadingTranscript = true;
+    transcriptRoom = currentRoom();
+    transcriptId = null;
+    rowState = new WeakMap();
+    persistenceRequest++;
+    persistenceError = "";
+    resetTranscript();
+    try {
+      if (!transcriptRoom) return;
+      const { id, record } = await requestTranscript("LOAD_TRANSCRIPT");
+      transcriptId = id;
+      if (!record) return;
 
-    startedAt = stored.startedAt || startedAt;
-    isRecording = stored.isRecording !== false;
-    isMinimized = stored.uiVersion === UI_VERSION ? Boolean(stored.isMinimized) : true;
-    captionLanguage = Object.hasOwn(QUICK_LANGUAGES, stored.captionLanguage)
-      ? stored.captionLanguage
-      : null;
-    for (const entry of stored.entries) {
-      if (entry?.id && entry?.text) {
-        entries.set(entry.id, entry);
+      startedAt = record.startedAt || startedAt;
+      isRecording = record.isRecording !== false;
+      isMinimized = record.uiVersion === UI_VERSION ? Boolean(record.isMinimized) : true;
+      captionLanguage = Object.hasOwn(QUICK_LANGUAGES, record.captionLanguage)
+        ? record.captionLanguage
+        : null;
+      for (const entry of record.entries) {
+        if (entry?.id && entry?.text) {
+          entries.set(entry.id, entry);
+          lastCaptionAt = Math.max(lastCaptionAt, Date.parse(entry.capturedAt) || 0);
+        }
       }
+    } catch (error) {
+      persistenceError = error.message;
+    } finally {
+      isLoadingTranscript = false;
     }
+  }
+
+  function updateFileStatus() {
+    if (!fileStatus) return;
+    fileStatus.textContent = persistenceError || (fileHandle
+      ? `即時寫入：${fileHandle.name}`
+      : "內容自動保存在此瀏覽器七天");
   }
 
   function updateStatus() {
@@ -206,9 +228,7 @@
     countLabel.textContent = `${entries.size} 則`;
     launcherCount.textContent = entries.size > 99 ? "99+" : String(entries.size);
     launcherCount.hidden = entries.size === 0;
-    fileStatus.textContent = fileHandle
-      ? `即時寫入：${fileHandle.name}`
-      : "內容已保存在此瀏覽器";
+    updateFileStatus();
 
     for (const [code, button] of languageButtons) {
       const isSelected = captionLanguage === code;
@@ -247,7 +267,7 @@
         speaker.textContent = entry.speaker;
 
         const time = document.createElement("time");
-        time.textContent = formatTime(entry.capturedAt);
+        time.textContent = formatTranscriptTime(entry.capturedAt);
 
         const text = document.createElement("div");
         text.className = "entry-text";
@@ -272,24 +292,38 @@
     fileWriteTimer = window.setTimeout(writeSelectedFile, FILE_WRITE_DELAY_MS);
   }
 
-  async function writeSelectedFile() {
-    if (!fileHandle) {
-      return;
-    }
+  function writeSelectedFile() {
+    const handle = fileHandle;
+    if (!handle) return pendingFileWrite;
+    const markdown = markdownText();
+    pendingFileWrite = pendingFileWrite.then(() => writeFile(handle, markdown));
+    return pendingFileWrite;
+  }
 
+  async function writeFile(handle, markdown) {
     try {
-      const writable = await fileHandle.createWritable();
-      await writable.write(markdownText());
+      const writable = await handle.createWritable();
+      await writable.write(markdown);
       await writable.close();
-      fileStatus.textContent = `已儲存：${fileHandle.name}`;
+      if (fileHandle === handle && !persistenceError) {
+        fileStatus.textContent = `已儲存：${handle.name}`;
+      }
     } catch (error) {
       console.warn("[meet-transcriber] could not write selected file", error);
+      if (fileHandle !== handle) return;
       fileHandle = null;
       fileStatus.textContent = "無法寫入檔案，請重新選擇";
     }
   }
 
   function upsertCaption(caption) {
+    if (isArchiving) {
+      captionsDuringArchive.set(caption.id, caption);
+      return;
+    }
+    if (lastCaptionAt && lastCaptionAt + TRANSCRIPT_RETENTION_MS <= Date.now()) {
+      resetTranscript();
+    }
     const existing = entries.get(caption.id);
     if (
       existing &&
@@ -310,8 +344,9 @@
       entries.set(caption.id, caption);
     }
 
+    lastCaptionAt = Math.max(lastCaptionAt, Date.parse(caption.capturedAt));
     renderEntries();
-    schedulePersist();
+    void persistTranscript();
     scheduleFileWrite();
   }
 
@@ -325,7 +360,9 @@
       window.clearTimeout(previous.timer);
     }
 
+    const captionState = rowState;
     const timer = window.setTimeout(() => {
+      if (captionState !== rowState) return;
       if (isRecording) {
         upsertCaption(caption);
       }
@@ -344,7 +381,15 @@
   }
 
   function scanCaptions() {
-    if (!isRecording) {
+    if (isLoadingTranscript) return;
+    if (transcriptRoom !== currentRoom()) {
+      if (!isArchiving) void restoreSession().then(() => {
+        renderEntries();
+        scanCaptions();
+      });
+      return;
+    }
+    if (!isRecording || !transcriptRoom) {
       return;
     }
 
@@ -363,8 +408,9 @@
     }
 
     try {
+      const sessionId = transcriptId;
       const date = new Date().toISOString().slice(0, 10);
-      fileHandle = await window.showSaveFilePicker({
+      const handle = await window.showSaveFilePicker({
         suggestedName: `meet-transcription-${date}.md`,
         types: [
           {
@@ -373,6 +419,8 @@
           },
         ],
       });
+      if (sessionId !== transcriptId || isArchiving || isLoadingTranscript) return;
+      fileHandle = handle;
       await writeSelectedFile();
       updateStatus();
     } catch (error) {
@@ -396,22 +444,47 @@
     return response;
   }
 
-  async function clearTranscript() {
-    if (entries.size && !window.confirm("確定要清除目前的逐字稿嗎？")) {
-      return;
-    }
+  async function archiveTranscript(confirmArchive = true) {
+    if (!entries.size || isArchiving || isLoadingTranscript) return;
+    if (confirmArchive && !window.confirm("將目前的逐字稿移到歷史清單並清空面板？")) return;
 
-    entries.clear();
-    startedAt = new Date().toISOString();
-    renderEntries();
-    schedulePersist();
-    scheduleFileWrite();
+    isArchiving = true;
+    persistenceRequest++;
+    try {
+      const { id } = await requestTranscript("ARCHIVE_TRANSCRIPT", {
+        id: transcriptId,
+        record: sessionData(),
+      });
+      // Finish the old live file before detaching it from the new transcript.
+      window.clearTimeout(fileWriteTimer);
+      void writeSelectedFile();
+      transcriptId = id;
+      resetTranscript();
+      persistenceError = "";
+      renderEntries();
+      fileStatus.textContent = "已移到歷史逐字稿";
+    } catch (error) {
+      persistenceError = error.message;
+      updateFileStatus();
+    } finally {
+      isArchiving = false;
+      for (const caption of captionsDuringArchive.values()) upsertCaption(caption);
+      captionsDuringArchive.clear();
+    }
+  }
+
+  function handleLeaveMeeting(event) {
+    const button = event.target.closest?.('button, [role="button"]');
+    const label = cleanText(button?.getAttribute("aria-label"));
+    if (/^(?:Leave (?:call|meeting)\b|離開(?:通話|會議)|离开(?:通话|会议))/i.test(label)) {
+      void archiveTranscript(false);
+    }
   }
 
   function toggleRecording() {
     isRecording = !isRecording;
     updateStatus();
-    schedulePersist();
+    void persistTranscript();
     if (isRecording) {
       scanCaptions();
     }
@@ -420,7 +493,7 @@
   function togglePanel() {
     isMinimized = !isMinimized;
     updateStatus();
-    schedulePersist();
+    void persistTranscript();
     if (!isMinimized) {
       ensureMeetCaptionsEnabled().then((result) => {
         if (result === "enabled" && !isChangingLanguage) {
@@ -881,7 +954,7 @@
       if (changed) {
         captionLanguage = code;
         languageStatus.textContent = `已同步 Meet CC · ${QUICK_LANGUAGES[code].label}`;
-        schedulePersist();
+        void persistTranscript();
       } else {
         languageStatus.textContent = "找不到字幕語言選單，請先開啟 Meet 的 CC 設定";
       }
@@ -919,7 +992,7 @@
           ? `Meet CC · ${QUICK_LANGUAGES[detected].label}`
           : "Meet CC 使用其他語言";
         updateStatus();
-        schedulePersist();
+        void persistTranscript();
       }
       return;
     }
@@ -1520,7 +1593,7 @@
     actions.append(
       createButton("選擇即時檔案", "primary", selectLiveFile),
       createButton("另存副本", "", downloadCopy),
-      createButton("清除", "", clearTranscript)
+      createButton("移到歷史", "", () => archiveTranscript())
     );
 
     fileStatus = document.createElement("div");
@@ -1541,6 +1614,7 @@
         isRecording,
         isMinimized,
         hasLiveFile: Boolean(fileHandle),
+        persistenceError,
       });
       return;
     }
@@ -1559,6 +1633,7 @@
         isRecording,
         isMinimized,
         hasLiveFile: Boolean(fileHandle),
+        persistenceError,
       });
       return;
     }
@@ -1573,6 +1648,16 @@
     await restoreSession();
     createPanel();
     renderEntries();
+    document.addEventListener("click", handleLeaveMeeting, true);
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local" || !changes[transcriptId]?.oldValue || changes[transcriptId].newValue) {
+        return;
+      }
+      if (!isArchiving && lastCaptionAt && lastCaptionAt + TRANSCRIPT_RETENTION_MS <= Date.now()) {
+        resetTranscript();
+        renderEntries();
+      }
+    });
 
     const observer = new MutationObserver(() => {
       scanCaptions();

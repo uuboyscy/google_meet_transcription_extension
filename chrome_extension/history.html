@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>歷史逐字稿</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      font-family: system-ui, sans-serif;
+      line-height: 1.5;
+    }
+    body {
+      max-width: 1000px;
+      margin: 32px auto;
+      padding: 0 20px;
+    }
+    h1, h2, p { margin: 0 0 12px; }
+    h1 { font-size: 26px; }
+    h2 { font-size: 17px; }
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(225px, 1fr) minmax(0, 2fr);
+      gap: 16px;
+    }
+    section {
+      min-width: 0;
+      padding: 16px;
+      border: 1px solid GrayText;
+      border-radius: 12px;
+    }
+    ul { list-style: none; margin: 0; padding: 0; }
+    li + li { margin-top: 8px; }
+    button {
+      padding: 8px 12px;
+      font: inherit;
+      cursor: pointer;
+      border-radius: 8px;
+    }
+    li button { width: 100%; text-align: start; }
+    button[aria-pressed="true"] { outline: 2px solid Highlight; }
+    button span { display: block; overflow-wrap: anywhere; }
+    .meta { font-size: 13px; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+    @media (max-width: 620px) {
+      .layout { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <h1>歷史逐字稿</h1>
+  <p>逐字稿保存在這個瀏覽器，從最後一則字幕起保留七天。</p>
+  <p id="status" role="status">正在讀取逐字稿…</p>
+  <main class="layout">
+    <section aria-labelledby="listTitle">
+      <h2 id="listTitle">最近的逐字稿</h2>
+      <ul id="transcripts"></ul>
+    </section>
+    <section aria-labelledby="previewTitle">
+      <h2 id="previewTitle">預覽</h2>
+      <button id="download" disabled>下載 Markdown</button>
+      <pre id="preview">選擇一筆逐字稿即可預覽。</pre>
+    </section>
+  </main>
+  <script src="history.js"></script>
+</body>
+</html>

@@ -3,6 +3,7 @@ const pageHintElement = document.getElementById("pageHint");
 const togglePanelButton = document.getElementById("togglePanel");
 const toggleRecordingButton = document.getElementById("toggleRecording");
 const downloadButton = document.getElementById("download");
+const historyButton = document.getElementById("history");
 
 let meetTab = null;
 
@@ -29,14 +30,15 @@ async function sendToMeet(type) {
 function showState(state) {
   statusElement.textContent =
     `${state.isRecording ? "正在擷取" : "已暫停"}，共 ${state.entries} 則字幕。` +
-    (state.hasLiveFile ? " 已連接即時檔案。" : " 內容保存在瀏覽器中。");
+    (state.persistenceError ? " " + state.persistenceError :
+      state.hasLiveFile ? " 已連接即時檔案。" : " 內容自動保存在瀏覽器七天。");
   toggleRecordingButton.textContent = state.isRecording ? "暫停擷取" : "繼續擷取";
 }
 
 async function initialize() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab?.url?.startsWith("https://meet.google.com/")) {
-    pageHintElement.textContent = "請先開啟 Google Meet 分頁。";
+    pageHintElement.textContent = "在 Google Meet 分頁可以擷取字幕。";
     statusElement.textContent = "逐字稿只會在 meet.google.com 上執行。";
     setControlsEnabled(false);
     return;
@@ -65,6 +67,11 @@ toggleRecordingButton.addEventListener("click", async () => {
 
 downloadButton.addEventListener("click", async () => {
   await sendToMeet("DOWNLOAD_TRANSCRIPT_FROM_PAGE");
+});
+
+historyButton.addEventListener("click", async () => {
+  await chrome.tabs.create({ url: chrome.runtime.getURL("history.html") });
+  window.close();
 });
 
 setControlsEnabled(false);
