@@ -1,7 +1,5 @@
-importScripts("transcript-format.js");
+importScripts("transcript-format.js", "transcript-storage.js");
 
-const LEGACY_KEY = "meetTranscriberSession";
-const RECORD_PREFIX = "meetTranscriberRecord:";
 const TAB_PREFIX = "meetTranscriberTab:";
 const CLEANUP_ALARM = "meetTranscriberCleanup";
 let pendingOperation = Promise.resolve();
@@ -12,49 +10,10 @@ function serialize(operation) {
   return result;
 }
 
-function timestamp(value) {
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : 0;
-}
-
-function lastCaptionTime(record) {
-  return record.entries.reduce(
-    (latest, entry) => Math.max(latest, timestamp(entry.capturedAt)),
-    0
-  ) || timestamp(record.startedAt);
-}
-
-function isTranscriptKey(key) {
-  return typeof key === "string" && (key === LEGACY_KEY || key.startsWith(RECORD_PREFIX));
-}
-
-function expiresAt(record) {
-  return lastCaptionTime(record) + TRANSCRIPT_RETENTION_MS;
-}
-
 async function pruneHistory() {
-  const stored = await chrome.storage.local.get(null);
-  const now = Date.now();
-  const expired = [];
-  const history = [];
-  for (const [key, record] of Object.entries(stored)) {
-    if (!isTranscriptKey(key) || !Array.isArray(record?.entries)) continue;
-    const expiry = expiresAt(record);
-    if (expiry <= now) {
-      expired.push(key);
-    } else if (record.entries.length) {
-      history.push({
-        id: key,
-        room: record.room || null,
-        startedAt: record.startedAt,
-        updatedAt: lastCaptionTime(record),
-        expiresAt: expiry,
-        count: record.entries.length,
-      });
-    }
-  }
+  const { history, expired } = collectTranscriptHistory(await chrome.storage.local.get(null));
   if (expired.length) await chrome.storage.local.remove(expired);
-  return history.sort((a, b) => b.updatedAt - a.updatedAt);
+  return history;
 }
 
 async function readRecord(key) {
@@ -106,24 +65,8 @@ async function saveSession(tabKey, room, { id, record }, archive) {
   return archive ? { id: await newSession(tabKey, room) } : {};
 }
 
-async function downloadTranscript(markdown, filename) {
-  const downloadId = await chrome.downloads.download({
-    url: "data:text/markdown;charset=utf-8," + encodeURIComponent(markdown),
-    filename,
-    saveAs: true,
-  });
-  return { downloadId };
-}
-
 async function getHistoryTranscript(id) {
-  const record = isTranscriptKey(id) && await readRecord(id);
-  if (!record?.entries.length) throw new Error("找不到逐字稿，可能已到期。");
-  const updatedAt = new Date(lastCaptionTime(record)).toISOString();
-  return {
-    markdown: formatTranscriptMarkdown({ ...record, updatedAt }),
-    filename: "meet-transcription-" + (record.room ? record.room + "-" : "") +
-      updatedAt.replace(/[:.]/g, "-") + ".md",
-  };
+  return historyTranscriptFile(isTranscriptKey(id) && await readRecord(id));
 }
 
 async function handleMessage(message, sender) {
@@ -178,14 +121,14 @@ function runCleanup() {
   serialize(pruneHistory).catch(console.error);
 }
 
-chrome.alarms.onAlarm.addListener((alarm) => {
+chrome.alarms?.onAlarm?.addListener((alarm) => {
   if (alarm.name === CLEANUP_ALARM) runCleanup();
 });
 chrome.runtime.onStartup.addListener(runCleanup);
 chrome.runtime.onInstalled.addListener(runCleanup);
 
 async function ensureCleanupAlarm() {
-  if (!await chrome.alarms.get(CLEANUP_ALARM)) {
+  if (chrome.alarms && !await chrome.alarms.get(CLEANUP_ALARM)) {
     await chrome.alarms.create(CLEANUP_ALARM, { periodInMinutes: 60 });
   }
 }

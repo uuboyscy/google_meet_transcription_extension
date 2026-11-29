@@ -49,8 +49,10 @@ function setup(initial) {
   const context = vm.createContext({
     chrome, console, crypto: { randomUUID },
     Date: class extends Date { static now() { return now; } },
-    importScripts(filename) {
-      vm.runInContext(fs.readFileSync(path.join(directory, filename), "utf8"), context);
+    importScripts(...filenames) {
+      for (const filename of filenames) {
+        vm.runInContext(fs.readFileSync(path.join(directory, filename), "utf8"), context);
+      }
     },
   });
   vm.runInContext(fs.readFileSync(path.join(directory, "background.js"), "utf8"), context);
@@ -169,13 +171,15 @@ test("background alarm physically removes expired transcripts and retains newer 
   assert.equal((await chrome.storage.local.get(newer.id))[newer.id].entries[0].text, "Still retained");
 });
 
-function meetPanel(send) {
+function meetPanel(send, local) {
   const directory = path.join(__dirname, "../chrome_extension");
   const context = vm.createContext({
     console,
+    crypto: { randomUUID },
     location: { pathname: "/abc-defg-hij" },
     window: { clearTimeout, setTimeout, confirm: () => true },
     chrome: {
+      storage: { local },
       runtime: {
         onMessage: createEvent(),
         sendMessage: ({ type, ...message }) => send(type, message),
@@ -184,6 +188,7 @@ function meetPanel(send) {
     Date: class extends Date { static now() { return NOW; } },
   });
   vm.runInContext(fs.readFileSync(path.join(directory, "transcript-format.js"), "utf8"), context);
+  vm.runInContext(fs.readFileSync(path.join(directory, "transcript-storage.js"), "utf8"), context);
   const source = fs.readFileSync(path.join(directory, "content.js"), "utf8");
   vm.runInContext(source.replace(/  initialize\(\)\.catch\([\s\S]*$/, `
     fileStatus = { textContent: "" };
@@ -214,4 +219,55 @@ test("Meet panel keeps its contents on archive failure, then clears after a succ
   const { history } = await send("LIST_TRANSCRIPTS");
   assert.equal(history.length, 1);
   assert.match((await send("PREVIEW_TRANSCRIPT", { id: history[0].id })).markdown, /Can still be recovered/);
+});
+
+test("saves and archives captions locally when the background never responds", async () => {
+  const local = createStorage();
+  const panel = meetPanel(async () => undefined, local);
+  await panel.restoreSession();
+  panel.upsertCaption(transcript("Saved without background").entries[0]);
+
+  const records = Object.values(await local.get(null));
+  assert.equal(records.length, 1);
+  assert.equal(records[0].entries[0].text, "Saved without background");
+  await panel.archiveTranscript();
+  assert.equal(panel.state().count, 0);
+  assert.deepEqual(Object.values(await local.get(null)), records);
+});
+
+test("history page lists and previews existing records without a background worker", async () => {
+  function element() {
+    return {
+      dataset: {},
+      children: [],
+      append(...children) { this.children.push(...children); },
+      replaceChildren(...children) { this.children = children; },
+      querySelectorAll() { return this.children.flatMap((item) => item.children); },
+      setAttribute() {},
+      addEventListener(type, handler) { this[type] = handler; },
+    };
+  }
+
+  const id = "meetTranscriberRecord:dia";
+  const elements = Object.fromEntries(
+    ["transcripts", "status", "preview", "download"].map((name) => [name, element()])
+  );
+  const context = vm.createContext({
+    chrome: {
+      storage: { local: createStorage({
+        [id]: transcript("Previously saved in Dia"),
+        "meetTranscriberRecord:expired": transcript("Expired", NOW - 7 * DAY),
+      }) },
+    },
+    document: { getElementById: (name) => elements[name], createElement: element },
+    window: { setTimeout() {}, clearTimeout() {}, addEventListener() {} },
+    Date: class extends Date { static now() { return NOW; } },
+  });
+  for (const filename of ["transcript-format.js", "transcript-storage.js", "history.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "../chrome_extension", filename), "utf8"), context);
+  }
+  await vm.runInContext("refreshHistory()", context);
+  assert.equal(elements.transcripts.children.length, 1);
+  await elements.transcripts.children[0].children[0].click();
+  assert.match(elements.preview.textContent, /Previously saved in Dia/);
 });

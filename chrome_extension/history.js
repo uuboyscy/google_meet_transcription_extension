@@ -7,10 +7,9 @@ let selectedId = null;
 let expiryTimer;
 let listRequest = 0;
 
-async function request(type, id) {
-  const response = await chrome.runtime.sendMessage({ type, id });
-  if (!response?.ok) throw new Error(response?.error || "無法讀取逐字稿。");
-  return response;
+async function readTranscriptFile(id) {
+  const stored = await chrome.storage.local.get(id);
+  return historyTranscriptFile(stored[id]);
 }
 
 async function showPreview(id) {
@@ -21,7 +20,7 @@ async function showPreview(id) {
   download.disabled = true;
   preview.textContent = "正在讀取預覽…";
   try {
-    const result = await request("PREVIEW_TRANSCRIPT", id);
+    const result = await readTranscriptFile(id);
     if (selectedId !== id) return;
     preview.textContent = result.markdown;
     download.disabled = false;
@@ -33,7 +32,7 @@ async function showPreview(id) {
 async function refreshHistory() {
   const requestId = ++listRequest;
   try {
-    const { history } = await request("LIST_TRANSCRIPTS");
+    const { history } = collectTranscriptHistory(await chrome.storage.local.get(null));
     if (requestId !== listRequest) return;
     const items = history.map((transcript) => {
       const item = document.createElement("li");
@@ -66,7 +65,7 @@ async function refreshHistory() {
       expiryTimer = window.setTimeout(refreshHistory, Math.max(0, earliestExpiry - Date.now()));
     }
   } catch (error) {
-    if (requestId === listRequest) status.textContent = error.message;
+    if (requestId === listRequest) status.textContent = "無法讀取本機逐字稿：" + error.message;
   }
 }
 
@@ -75,7 +74,8 @@ download.addEventListener("click", async () => {
   if (!id) return;
   download.disabled = true;
   try {
-    await request("DOWNLOAD_HISTORY_TRANSCRIPT", id);
+    const { markdown, filename } = await readTranscriptFile(id);
+    await downloadTranscript(markdown, filename);
   } catch (error) {
     if (id === selectedId) status.textContent = error.message;
   } finally {

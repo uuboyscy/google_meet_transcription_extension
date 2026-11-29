@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Google Meet Caption Transcriber",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Shows, saves, and quickly changes the language of Google Meet captions.",
   "action": {
     "default_title": "Meet Caption Transcriber",
@@ -14,7 +14,7 @@
   "content_scripts": [
     {
       "matches": ["https://meet.google.com/*"],
-      "js": ["transcript-format.js", "content.js"],
+      "js": ["transcript-format.js", "transcript-storage.js", "content.js"],
       "run_at": "document_idle"
     }
   ]

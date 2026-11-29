@@ -37,6 +37,7 @@
   let fileWriteTimer = null;
   let pendingFileWrite = Promise.resolve();
   let transcriptId = null;
+  let useLocalTranscript = false;
   let transcriptRoom = null;
   let lastCaptionAt = 0;
   let isLoadingTranscript = false;
@@ -136,9 +137,32 @@
   }
 
   async function requestTranscript(type, data = {}) {
-    const response = await chrome.runtime.sendMessage({ type, room: transcriptRoom, ...data });
-    if (!response?.ok) throw new Error(response?.error || "無法連線到逐字稿儲存功能。");
+    let response;
+    try {
+      response = await chrome.runtime.sendMessage({ type, room: transcriptRoom, ...data });
+    } catch (error) {
+      console.warn("[meet-transcriber] background message failed", error);
+    }
+    if (!response) return null;
+    if (!response.ok) throw new Error(response.error || "逐字稿儲存失敗。");
     return response;
+  }
+
+  function startLocalTranscript() {
+    useLocalTranscript = true;
+    transcriptId = RECORD_PREFIX + crypto.randomUUID();
+  }
+
+  async function saveLocalTranscript() {
+    if (!entries.size) return;
+    const record = sessionData();
+    if (expiresAt(record) <= Date.now()) throw new Error("逐字稿已超過七天保存期限。");
+    try {
+      await chrome.storage.local.set({ [transcriptId]: { ...record, room: transcriptRoom } });
+    } catch (error) {
+      console.warn("[meet-transcriber] local write failed", error);
+      throw new Error("無法儲存在此瀏覽器，請在關閉 Meet 前另存副本。");
+    }
   }
 
   async function persistTranscript() {
@@ -146,7 +170,17 @@
     const request = ++persistenceRequest;
     let errorMessage = "";
     try {
-      await requestTranscript("SAVE_TRANSCRIPT", { id: transcriptId, record: sessionData() });
+      if (!useLocalTranscript) {
+        const response = await requestTranscript("SAVE_TRANSCRIPT", {
+          id: transcriptId,
+          record: sessionData(),
+        });
+        if (!response) {
+          if (request !== persistenceRequest) return;
+          startLocalTranscript();
+        }
+      }
+      if (useLocalTranscript) await saveLocalTranscript();
     } catch (error) {
       errorMessage = error.message;
     }
@@ -171,13 +205,19 @@
     isLoadingTranscript = true;
     transcriptRoom = currentRoom();
     transcriptId = null;
+    useLocalTranscript = false;
     rowState = new WeakMap();
     persistenceRequest++;
     persistenceError = "";
     resetTranscript();
     try {
       if (!transcriptRoom) return;
-      const { id, record } = await requestTranscript("LOAD_TRANSCRIPT");
+      const session = await requestTranscript("LOAD_TRANSCRIPT");
+      if (!session) {
+        startLocalTranscript();
+        return;
+      }
+      const { id, record } = session;
       transcriptId = id;
       if (!record) return;
 
@@ -194,7 +234,8 @@
         }
       }
     } catch (error) {
-      persistenceError = error.message;
+      console.warn("[meet-transcriber] could not load background session", error);
+      startLocalTranscript();
     } finally {
       isLoadingTranscript = false;
     }
@@ -433,15 +474,21 @@
 
   async function downloadCopy() {
     const date = new Date().toISOString().replace(/[:.]/g, "-");
-    const response = await chrome.runtime.sendMessage({
-      type: "DOWNLOAD_TRANSCRIPT",
-      markdown: markdownText(),
-      filename: `meet-transcription-${date}.md`,
-    });
-    if (!response?.ok && response?.error) {
-      fileStatus.textContent = `另存失敗：${response.error}`;
+    const markdown = markdownText();
+    const filename = `meet-transcription-${date}.md`;
+    try {
+      const response = await requestTranscript("DOWNLOAD_TRANSCRIPT", { markdown, filename });
+      if (response) return response;
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(new Blob([markdown], { type: "text/markdown;charset=utf-8" }));
+      link.download = filename;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      return { ok: true };
+    } catch (error) {
+      fileStatus.textContent = `另存失敗：${error.message}`;
+      return { ok: false, error: error.message };
     }
-    return response;
   }
 
   async function archiveTranscript(confirmArchive = true) {
@@ -451,14 +498,20 @@
     isArchiving = true;
     persistenceRequest++;
     try {
-      const { id } = await requestTranscript("ARCHIVE_TRANSCRIPT", {
+      const response = useLocalTranscript ? null : await requestTranscript("ARCHIVE_TRANSCRIPT", {
         id: transcriptId,
         record: sessionData(),
       });
+      if (response) {
+        transcriptId = response.id;
+      } else {
+        if (!useLocalTranscript) startLocalTranscript();
+        await saveLocalTranscript();
+        startLocalTranscript();
+      }
       // Finish the old live file before detaching it from the new transcript.
       window.clearTimeout(fileWriteTimer);
       void writeSelectedFile();
-      transcriptId = id;
       resetTranscript();
       persistenceError = "";
       renderEntries();
